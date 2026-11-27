@@ -106,6 +106,7 @@ pub fn publication(r: &Record) -> Result<Published> {
             Some(1) => 7,
             Some(2) => 8,
             Some(3) => 9,
+            Some(4) => 10,
             Some(_) => return Err("observation epoch version".into()),
         },
         identity: r.journal.identity.clone(),

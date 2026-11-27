@@ -2,7 +2,7 @@
  * Trusted host API: ingestPrefix is NOT a ledger verifier or a public user method.
  * The backing store must atomically commit the whole replacement, or retain the old one.
  */
-import {makeEpoch,makeCheckpoint,validateEpoch,validateEpochPredecessor,epochOutput} from './epoch.mjs';
+import {makeEpoch,makeCheckpoint,makeRecovery,validateEpoch,validateEpochPredecessor,epochOutput} from './epoch.mjs';
 import {publication} from '../observation/publication.mjs';
 import {AtomicJournalStore, SegmentJournal} from './journal.mjs';
 import {VerifiedInbox} from '../source/inbox.mjs';
@@ -47,6 +47,14 @@ function validate(record, kernel) {
     if (sha256(encodeSeal(j.stage.seal)) !== i.reservation.seal_hash
         || !same(j.stage.inputs, pair.inbox.selection(j.stage.seal.source_to_exclusive)))
       throw new Error('coordinator reserved inputs divergence');
+  }
+  if(j.epoch?.version===4&&j.head.segment_id===j.epoch.segment_id){
+    const o=j.epoch.recovery,retained=i.pending.filter(row=>row.position<o.admitted_cursor);
+    if(i.cursor<o.admitted_cursor||retained.length!==o.pending_count
+      ||inputRoot(retained,i.retired_to,o.admitted_cursor)!==o.pending_root)throw new Error('recovery retained pending prefix');
+    if(j.stage){const s=j.stage.seal,old=o.reserved_seal;
+      if(s.logical_end!==old.logical_end||s.source_to_exclusive!==old.source_to_exclusive
+        ||s.source_anchor!==old.source_anchor||s.input_root!==old.input_root||s.input_count!==old.input_count)throw new Error('recovery first successor obligation');}
   }
   if (encodeCanonical(record).length > MAX_COORDINATOR_BYTES) throw new Error('coordinator byte capacity');
   return pair;
@@ -112,6 +120,15 @@ export class TimelineCoordinator {
     const r=this.store.read();this.#transitionBoundary(r,true,true);
     return makeCheckpoint(publication(r).bytes,out,r.inbox.source_anchor,metadataHash,r.inbox.cursor);
   }
+  prepareRecovery(identity,out,metadataHash){
+    const r=this.store.read(),j=r.journal,i=r.inbox,s=j.stage;
+    if(!j.epoch||!s||!i.pending.length||same(identity,j.identity)||identity.source_id!==j.identity.source_id)throw new Error('unsupported recovery boundary');
+    const anchor=j.head.seal?.source_anchor??j.epoch.source_anchor;
+    const recovery={version:1,coordinator_revision:r.revision,admitted_cursor:i.cursor,admitted_anchor:i.source_anchor,
+      pending_count:i.pending.length,pending_root:inputRoot(i.pending,i.retired_to,i.cursor),
+      reserved_seal:structuredClone(s.seal),reserved_stage_hash:sha256(encodeCanonical(s))};
+    return makeRecovery(publication(r).bytes,identity,out,anchor,metadataHash,recovery);
+  }
   #transitionBoundary(r,allowCheckpoint=false,allowEmptyPrefix=false){const j=r.journal,i=r.inbox;
     if(j.stage||i.reservation||i.pending.length||(!allowEmptyPrefix&&(i.cursor!==i.retired_to||i.cursor!==j.head.source_to_exclusive))||(!j.head.seal&&!(allowCheckpoint&&j.epoch&&j.head.segment_id!==null)))throw new Error('epoch requires drained committed boundary');
   }
@@ -128,12 +145,18 @@ export class TimelineCoordinator {
         const e=structuredClone(action.epoch),out={state:unhex(action.state_hex),events:unhex(action.event_hex),scores:unhex(action.score_hex)};
         validateEpoch(e);epochOutput(e,out);
         if(j.epoch&&same(j.epoch,e)){unchanged=true;break;}
-        this.#transitionBoundary(r,e.version===3||j.epoch?.version===3,e.version===3);
+        if(e.version===4){const o=e.recovery,s=j.stage,anchor=j.head.seal?.source_anchor??j.epoch?.source_anchor;
+          if(!s||o.coordinator_revision!==r.revision||o.admitted_cursor!==i.cursor||o.admitted_anchor!==i.source_anchor
+            ||o.pending_count!==i.pending.length||o.pending_root!==inputRoot(i.pending,i.retired_to,i.cursor)
+            ||!same(o.reserved_seal,s.seal)||o.reserved_stage_hash!==sha256(encodeCanonical(s))
+            ||e.source_cursor!==i.retired_to||e.source_anchor!==anchor)throw new Error('recovery expected journal/inbox obligation');
+        }else this.#transitionBoundary(r,e.version===3||j.epoch?.version===3,e.version===3);
         validateEpochPredecessor(e,publication(r).bytes);
-        if(e.source_cursor!==i.cursor||e.source_anchor!==i.source_anchor)throw new Error('epoch expected predecessor/source');
+        if(e.version!==4&&(e.source_cursor!==i.cursor||e.source_anchor!==i.source_anchor))throw new Error('epoch expected predecessor/source');
         r.version=6;j.version=3;j.identity=structuredClone(e.new_identity);j.epoch=e;
         j.head={segment_id:e.segment_id,logical_end:e.logical_boundary,source_to_exclusive:e.source_cursor,
           manifest_hash:e.transition_hash,state_hash:e.state_hash,state_hex:action.state_hex,seal:null,event_hex:action.event_hex,score_hex:action.score_hex};
+        if(e.version===4){j.stage=null;i.reservation=null;}
         if(e.version===3)i.retired_to=e.source_cursor;
         i.last_ack=e.transition_hash;j.fence++;j.revision++;i.revision++;break;
       }
@@ -155,11 +178,15 @@ export class TimelineCoordinator {
       }
       case 'seal': {
         if (j.stage || i.reservation) throw new Error('coordinator already sealed');
-        const h=j.head, inputs=canonicalInputs(i.pending);
+        const h=j.head,o=j.epoch?.version===4&&h.segment_id===j.epoch.segment_id?j.epoch.recovery:null;
+        const cutoff=o?o.reserved_seal.source_to_exclusive:i.cursor;
+        if(o&&uint(action.logical_end)!==o.reserved_seal.logical_end)throw new Error('recovery logical interval');
+        const inputs=canonicalInputs(i.pending.filter(row=>row.position<cutoff));
         const seal=makeSeal({...j.identity, segment_id:h.segment_id===null?0n:h.segment_id+1n,
           logical_start:h.logical_end,logical_end:uint(action.logical_end),source_from:h.source_to_exclusive,
-          source_to_exclusive:i.cursor,source_anchor:i.source_anchor,previous_state:h.state_hash,
-          previous_manifest:h.manifest_hash,...(j.epoch?{epoch_hash:j.epoch.transition_hash}:{})},inputs,i.cursor);
+          source_to_exclusive:cutoff,source_anchor:o?o.reserved_seal.source_anchor:i.source_anchor,previous_state:h.state_hash,
+          previous_manifest:h.manifest_hash,...(j.epoch?{epoch_hash:j.epoch.transition_hash}:{})},inputs,cutoff);
+        if(o&&(seal.input_count!==o.reserved_seal.input_count||seal.input_root!==o.reserved_seal.input_root))throw new Error('recovery original input prefix');
         // A thrown begin/snapshot leaves the authoritative input reservation untouched.
         cursor=this.kernel.begin(unhex(h.state_hex), inputs, seal);
         const saved=cursor.snapshot(); j.fence++; j.revision++;

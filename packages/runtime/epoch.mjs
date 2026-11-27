@@ -37,6 +37,12 @@ export function epochOutput(e,out){
    ||sha256(out.state)!==e.state_hash||sha256(out.events)!==e.event_hash||sha256(out.scores)!==e.score_hash)throw new Error('epoch output commitment');
 }
 export function makeEpoch(previousBytes,identity,out,sourceAnchor,metadataHash){return makeEpochKind(previousBytes,identity,out,sourceAnchor,metadataHash,false);}
+export function makeRecovery(previousBytes,identity,out,sourceAnchor,metadataHash,recovery){
+ const e=makeEpochKind(previousBytes,identity,out,sourceAnchor,metadataHash,false);
+ if(e.version!==2)throw new Error('recovery requires authenticated predecessor');
+ e.version=4;e.recovery=structuredClone(recovery);e.transition_hash=sha256(epochPayload(e));
+ validateEpoch(e);validateEpochPredecessor(e,previousBytes);epochOutput(e,out);return e;
+}
 /** Explicit same-identity application context checkpoint, without logical advance; it can acknowledge only an already verified empty source prefix. */
 export function makeCheckpoint(previousBytes,out,sourceAnchor,metadataHash,sourceCursor){return makeEpochKind(previousBytes,decodeCanonical(previousBytes).identity,out,sourceAnchor,metadataHash,true,sourceCursor);}
 function makeEpochKind(previousBytes,identity,out,sourceAnchor,metadataHash,checkpoint,sourceCursor){
@@ -46,7 +52,7 @@ function makeEpochKind(previousBytes,identity,out,sourceAnchor,metadataHash,chec
  if(p.version===6&&!p.epoch){
   if(checkpoint)throw new Error('checkpoint requires an authenticated epoch');
   extension={version:1,previous_publication_hex:hex(previousBytes)};
- }else if([7,8,9].includes(p.version)&&p.epoch){
+ }else if([7,8,9,10].includes(p.version)&&p.epoch){
   validateEpoch(p.epoch);
   extension={version:checkpoint?3:2,previous_publication_hex:'',transition_index:(p.epoch.transition_index??1n)+1n,
    previous_chain_hash:epochChainHash(p.epoch),predecessor:{publication_hash:sha256(previousBytes),version:p.version,

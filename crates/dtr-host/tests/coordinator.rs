@@ -653,3 +653,150 @@ fn checkpoint_acknowledges_only_an_already_verified_empty_prefix() {
     assert!(h.prepare_checkpoint(&output(), "ef".repeat(32)).is_err());
     assert_eq!(saved, h.snapshot().unwrap());
 }
+
+#[test]
+fn sealed_sparse_recovery_retains_exact_obligations_and_crosses_to_ordinary_epoch() {
+    use dtr_host::observation::publication;
+    use dtr_wire::hex;
+    let mut h = committed();
+    let first = h
+        .prepare_transition(next_identity(), &output(), "cd".repeat(32))
+        .unwrap();
+    h.apply(transition(&first)).unwrap();
+    finish(&mut h, Some(2));
+    let predecessor = publication(&h.record).unwrap();
+    h.apply(Action::IngestOrdered {
+        start: Int::from(2),
+        end: Int::from(10),
+        inputs: vec![
+            Input {
+                position: Int::from(4),
+                payload_hex: "aa".into(),
+            },
+            Input {
+                position: Int::from(8),
+                payload_hex: "bb".into(),
+            },
+        ],
+        anchor: "bc".repeat(32),
+    })
+    .unwrap();
+    h.apply(Action::Seal {
+        logical_end: Int::from(3),
+    })
+    .unwrap();
+    h.apply(Action::Step { budget: 1 }).unwrap();
+    h.apply(Action::IngestOrdered {
+        start: Int::from(10),
+        end: Int::from(12),
+        inputs: vec![Input {
+            position: Int::from(11),
+            payload_hex: "cc".into(),
+        }],
+        anchor: "bd".repeat(32),
+    })
+    .unwrap();
+    let before = h.snapshot().unwrap();
+    assert!(h
+        .prepare_transition(next_identity(), &output(), "ef".repeat(32))
+        .is_err());
+    let recovery_identity = Identity {
+        rules_hash: "07".repeat(32),
+        schema_hash: "08".repeat(32),
+        ..next_identity()
+    };
+    let epoch = h
+        .prepare_recovery(recovery_identity, &output(), "ef".repeat(32))
+        .unwrap();
+    assert_eq!(epoch.version, 4);
+    assert_eq!(epoch.source_cursor, Int::from(2));
+    assert_eq!(
+        epoch.recovery.as_ref().unwrap().admitted_cursor,
+        Int::from(12)
+    );
+    let mut altered = epoch.clone();
+    altered.recovery.as_mut().unwrap().pending_root = "ff".repeat(32);
+    altered.transition_hash = altered.commitment().unwrap();
+    assert!(h.apply(transition(&altered)).is_err());
+    assert_eq!(h.snapshot().unwrap(), before);
+    let stale = h.propose(transition(&epoch)).unwrap();
+    h.apply(transition(&epoch)).unwrap();
+    assert!(h.commit(stale).is_err());
+    load(&mut h);
+    assert_eq!(h.record.inbox.pending.len(), 3);
+    assert_eq!(h.record.inbox.retired_to, Int::from(2));
+    assert_eq!(h.record.inbox.cursor, Int::from(12));
+    assert!(h.record.journal.stage.is_none());
+    assert!(h.record.inbox.reservation.is_none());
+    let checkpoint = publication(&h.record).unwrap();
+    assert_eq!(checkpoint.data.version, 10);
+    assert!(h
+        .apply(Action::Seal {
+            logical_end: Int::from(4)
+        })
+        .is_err());
+    h.apply(Action::Seal {
+        logical_end: Int::from(3),
+    })
+    .unwrap();
+    let saved_stage = h.record.journal.stage.as_ref().unwrap();
+    assert_eq!(saved_stage.inputs.len(), 2);
+    assert_eq!(saved_stage.seal.source_to_exclusive, Int::from(10));
+    assert_eq!(saved_stage.seal.source_anchor, "bc".repeat(32));
+    assert_eq!(
+        saved_stage.seal.input_root,
+        epoch.recovery.as_ref().unwrap().reserved_seal.input_root
+    );
+    h.apply(Action::Step { budget: 1 }).unwrap();
+    load(&mut h);
+    h.apply(Action::Step { budget: 2 }).unwrap();
+    let ready = h
+        .record
+        .journal
+        .stage
+        .as_ref()
+        .unwrap()
+        .ready_hash
+        .clone()
+        .unwrap();
+    h.apply(Action::Publish {
+        manifest_hash: ready.clone(),
+    })
+    .unwrap();
+    h.apply(Action::Publish {
+        manifest_hash: ready,
+    })
+    .unwrap();
+    assert_eq!(h.record.inbox.retired_to, Int::from(10));
+    assert_eq!(h.record.inbox.pending.len(), 1);
+    let successor = publication(&h.record).unwrap();
+    finish(&mut h, Some(4));
+    assert_eq!(h.record.inbox.retired_to, Int::from(12));
+    assert!(h.record.inbox.pending.is_empty());
+    let ordinary = h
+        .prepare_transition(
+            Identity {
+                rules_hash: "09".repeat(32),
+                ..h.record.journal.identity.clone()
+            },
+            &output(),
+            "fe".repeat(32),
+        )
+        .unwrap();
+    assert_eq!(ordinary.version, 2);
+    h.apply(transition(&ordinary)).unwrap();
+    load(&mut h);
+    let actual = serde_json::json!({"predecessor_publication_hex":hex(&predecessor.bytes),
+        "recovery_epoch_hex":hex(&encode(&epoch).unwrap()),"recovery_publication_hex":hex(&checkpoint.bytes),
+        "first_recovered_seal_hex":hex(&successor.data.head.seal.as_ref().unwrap().bytes().unwrap()),
+        "first_recovered_publication_hex":hex(&successor.bytes)});
+    if let Ok(path) = std::env::var("DTR_RECOVERY_REVIEW_VECTOR") {
+        std::fs::write(path, serde_json::to_vec_pretty(&actual).unwrap()).unwrap();
+    } else {
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/recovery-epoch-v4.json"
+        ))
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+}

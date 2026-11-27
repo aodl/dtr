@@ -6,7 +6,7 @@ use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard};
 pub mod epoch;
-use epoch::Epoch;
+use epoch::{Epoch, RecoveryObligation};
 
 const SAFE: u64 = (1u64 << 53) - 1;
 pub const MAX_IMAGE: usize = 8 * 1024 * 1024;
@@ -506,6 +506,27 @@ impl<K: Kernel> Coordinator<K> {
         }
         input_root(&i.pending, number(&i.retired_to)?, number(&i.cursor)?)?;
         self.validate_committed_head(j, i)?;
+        if let Some(epoch) = j
+            .epoch
+            .as_ref()
+            .filter(|e| e.version == 4 && h.segment_id.as_ref() == Some(&e.segment_id))
+        {
+            let obligation = epoch.recovery.as_ref().ok_or("recovery obligation")?;
+            if i.cursor < obligation.admitted_cursor
+                || selected(i, number(&obligation.admitted_cursor)?)?.len()
+                    != obligation.pending_count as usize
+                || input_root(
+                    &selected(i, number(&obligation.admitted_cursor)?)?,
+                    number(&i.retired_to)?,
+                    number(&obligation.admitted_cursor)?,
+                )? != obligation.pending_root
+            {
+                return Err("recovery retained pending prefix".into());
+            }
+            if let Some(stage) = &j.stage {
+                epoch.check_recovery_first_seal(&stage.seal)?;
+            }
+        }
         match (&j.stage, &i.reservation) {
             (None, None) => {}
             (Some(stage), Some(res)) => {
@@ -636,6 +657,52 @@ impl<K: Kernel> Coordinator<K> {
             metadata_hash,
         )
     }
+    /// Exceptional replacement of one uncommitted sealed cursor. The
+    /// authenticated pending inputs and admitted frontier remain untouched.
+    pub fn prepare_recovery(
+        &self,
+        identity: Identity,
+        out: &Output,
+        metadata_hash: String,
+    ) -> Result<Epoch> {
+        self.validate()?;
+        let j = &self.record.journal;
+        let i = &self.record.inbox;
+        let stage = j.stage.as_ref().ok_or("recovery requires sealed stage")?;
+        if j.epoch.is_none()
+            || i.pending.is_empty()
+            || identity == j.identity
+            || identity.source_id != j.identity.source_id
+        {
+            return Err("unsupported recovery boundary".into());
+        }
+        let anchor = j
+            .head
+            .seal
+            .as_ref()
+            .map(|s| &s.source_anchor)
+            .or_else(|| j.epoch.as_ref().map(|e| &e.source_anchor))
+            .ok_or("recovery predecessor anchor")?
+            .clone();
+        let obligation = RecoveryObligation {
+            version: 1,
+            coordinator_revision: self.record.revision,
+            admitted_cursor: i.cursor.clone(),
+            admitted_anchor: i.source_anchor.clone(),
+            pending_count: i.pending.len() as u32,
+            pending_root: input_root(&i.pending, number(&i.retired_to)?, number(&i.cursor)?)?,
+            reserved_seal: stage.seal.clone(),
+            reserved_stage_hash: hash(&encode(stage)?),
+        };
+        Epoch::recover(
+            &observation::publication(&self.record)?.bytes,
+            identity,
+            out,
+            anchor,
+            metadata_hash,
+            obligation,
+        )
+    }
     fn transition_boundary(&self, allow_checkpoint: bool, allow_empty_prefix: bool) -> Result<()> {
         let r = &self.record;
         let i = &r.inbox;
@@ -679,20 +746,55 @@ impl<K: Kernel> Coordinator<K> {
                 if retry {
                     unchanged = true;
                 } else {
-                    self.transition_boundary(
-                        epoch.version == 3
-                            || self
-                                .record
-                                .journal
-                                .epoch
-                                .as_ref()
-                                .is_some_and(|e| e.version == 3),
-                        epoch.version == 3,
-                    )?;
+                    if epoch.version == 4 {
+                        let obligation = epoch.recovery.as_ref().ok_or("recovery obligation")?;
+                        let stage = r
+                            .journal
+                            .stage
+                            .as_ref()
+                            .ok_or("recovery requires sealed stage")?;
+                        let committed_anchor = r
+                            .journal
+                            .head
+                            .seal
+                            .as_ref()
+                            .map(|s| &s.source_anchor)
+                            .or_else(|| r.journal.epoch.as_ref().map(|e| &e.source_anchor))
+                            .ok_or("recovery predecessor anchor")?;
+                        if obligation.coordinator_revision != r.revision
+                            || obligation.admitted_cursor != r.inbox.cursor
+                            || obligation.admitted_anchor != r.inbox.source_anchor
+                            || obligation.pending_count as usize != r.inbox.pending.len()
+                            || obligation.pending_root
+                                != input_root(
+                                    &r.inbox.pending,
+                                    number(&r.inbox.retired_to)?,
+                                    number(&r.inbox.cursor)?,
+                                )?
+                            || obligation.reserved_seal != stage.seal
+                            || obligation.reserved_stage_hash != hash(&encode(stage)?)
+                            || epoch.source_cursor != r.inbox.retired_to
+                            || &epoch.source_anchor != committed_anchor
+                        {
+                            return Err("recovery expected journal/inbox obligation".into());
+                        }
+                    } else {
+                        self.transition_boundary(
+                            epoch.version == 3
+                                || self
+                                    .record
+                                    .journal
+                                    .epoch
+                                    .as_ref()
+                                    .is_some_and(|e| e.version == 3),
+                            epoch.version == 3,
+                        )?;
+                    }
                     let previous = observation::publication(&self.record)?.bytes;
                     epoch.expected_predecessor(&previous)?;
-                    if epoch.source_cursor != r.inbox.cursor
-                        || epoch.source_anchor != r.inbox.source_anchor
+                    if epoch.version != 4
+                        && (epoch.source_cursor != r.inbox.cursor
+                            || epoch.source_anchor != r.inbox.source_anchor)
                     {
                         return Err("epoch expected predecessor/source".into());
                     }
@@ -710,6 +812,10 @@ impl<K: Kernel> Coordinator<K> {
                         event_hex,
                         score_hex,
                     };
+                    if epoch.version == 4 {
+                        r.journal.stage = None;
+                        r.inbox.reservation = None;
+                    }
                     if epoch.version == 3 {
                         r.inbox.retired_to = epoch.source_cursor.clone();
                     }
@@ -759,7 +865,21 @@ impl<K: Kernel> Coordinator<K> {
                     return Err("coordinator already sealed".into());
                 }
                 let h = &j.head;
-                let inputs = selected(i, number(&i.cursor)?)?;
+                let recovery = j
+                    .epoch
+                    .as_ref()
+                    .filter(|e| e.version == 4 && h.segment_id.as_ref() == Some(&e.segment_id))
+                    .and_then(|e| e.recovery.as_ref());
+                let (cutoff, source_anchor) = if let Some(obligation) = recovery {
+                    let old = &obligation.reserved_seal;
+                    if logical_end != old.logical_end {
+                        return Err("recovery logical interval".into());
+                    }
+                    (old.source_to_exclusive.clone(), old.source_anchor.clone())
+                } else {
+                    (i.cursor.clone(), i.source_anchor.clone())
+                };
+                let inputs = selected(i, number(&cutoff)?)?;
                 let id = match &h.segment_id {
                     None => 0,
                     Some(n) => number(n)?.checked_add(1).ok_or("segment overflow")?,
@@ -769,10 +889,10 @@ impl<K: Kernel> Coordinator<K> {
                     logical_start: h.logical_end.clone(),
                     logical_end,
                     source_from: h.source_to_exclusive.clone(),
-                    source_to_exclusive: i.cursor.clone(),
+                    source_to_exclusive: cutoff.clone(),
                     input_count: inputs.len() as u32,
                     source_id: j.identity.source_id.clone(),
-                    source_anchor: i.source_anchor.clone(),
+                    source_anchor,
                     rules_hash: j.identity.rules_hash.clone(),
                     config_hash: j.identity.config_hash.clone(),
                     schema_hash: j.identity.schema_hash.clone(),
@@ -782,9 +902,16 @@ impl<K: Kernel> Coordinator<K> {
                     input_root: input_root(
                         &inputs,
                         number(&h.source_to_exclusive)?,
-                        number(&i.cursor)?,
+                        number(&cutoff)?,
                     )?,
                 };
+                if let Some(obligation) = recovery {
+                    if s.input_count != obligation.reserved_seal.input_count
+                        || s.input_root != obligation.reserved_seal.input_root
+                    {
+                        return Err("recovery original input prefix".into());
+                    }
+                }
                 validate_seal(j, &s, &inputs)?;
                 let bytes = self.kernel.begin(&unhex(&h.state_hex)?, &inputs, &s)?;
                 i.reservation = Some(Reservation {

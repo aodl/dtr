@@ -1,6 +1,6 @@
 //! Generic authenticated, zero-time epoch checkpoints. No application migration logic.
 use crate::observation::{Publication, CHUNK, MAX_ARTIFACT};
-use crate::{digest, manifest_root, number, Head, Identity, Output};
+use crate::{digest, manifest_root, number, Head, Identity, Output, Seal};
 use dtr_wire::{decode, encode, hash, hex, unhex, Int, Result};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,22 @@ pub struct EpochPredecessor {
     pub source_anchor: Option<String>,
 }
 
+/// Exact uncommitted obligation replaced at an exceptional recovery epoch.
+/// The original stage remains auditable by its canonical hash; the first
+/// successor seal must execute its original logical and source interval.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryObligation {
+    pub version: u32,
+    pub coordinator_revision: u64,
+    pub admitted_cursor: Int,
+    pub admitted_anchor: String,
+    pub pending_count: u32,
+    pub pending_root: String,
+    pub reserved_seal: Seal,
+    pub reserved_stage_hash: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Epoch {
@@ -46,6 +62,8 @@ pub struct Epoch {
     pub previous_chain_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor: Option<EpochPredecessor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryObligation>,
 }
 
 impl Epoch {
@@ -59,6 +77,7 @@ impl Epoch {
             1 => b"DTREPOCH1".to_vec(),
             2 => b"DTREPOCH2".to_vec(),
             3 => b"DTREPOCH3".to_vec(),
+            4 => b"DTREPOCH4".to_vec(),
             _ => return Err("epoch version".into()),
         };
         bytes.extend(encode(&value)?);
@@ -73,7 +92,7 @@ impl Epoch {
             {
                 Ok(1)
             }
-            2 | 3 => {
+            2..=4 => {
                 let n = number(
                     self.transition_index
                         .as_ref()
@@ -207,7 +226,7 @@ impl Epoch {
         ] {
             digest(d)?;
         }
-        if !matches!(predecessor.version, 7..=9)
+        if !matches!(predecessor.version, 7..=10)
             || (self.new_identity == predecessor.identity) != (self.version == 3)
             || self.new_identity.source_id != predecessor.identity.source_id
             || number(&self.segment_id)?
@@ -222,6 +241,35 @@ impl Epoch {
             }
         {
             return Err("epoch predecessor boundary/identity".into());
+        }
+        if self.version == 4 {
+            if predecessor.version == 10 {
+                return Err("recovery predecessor epoch".into());
+            }
+            let obligation = self.recovery.as_ref().ok_or("recovery obligation")?;
+            if obligation.version != 1
+                || obligation.coordinator_revision > (1u64 << 53) - 1
+                || obligation.pending_count == 0
+                || obligation.pending_count > 4096
+                || obligation.admitted_cursor < self.source_cursor
+                || obligation.reserved_seal.source_from != self.source_cursor
+                || obligation.reserved_seal.source_to_exclusive > obligation.admitted_cursor
+                || obligation.reserved_seal.segment_id != self.segment_id
+                || obligation.reserved_seal.logical_start != self.logical_boundary
+                || obligation.reserved_seal.source_id != self.new_identity.source_id
+            {
+                return Err("recovery obligation bounds".into());
+            }
+            for value in [
+                &obligation.admitted_anchor,
+                &obligation.pending_root,
+                &obligation.reserved_stage_hash,
+            ] {
+                digest(value)?;
+            }
+            obligation.reserved_seal.bytes()?;
+        } else if self.recovery.is_some() {
+            return Err("ordinary epoch recovery extension".into());
         }
         if self.version == 3 {
             let old_anchor = predecessor
@@ -249,7 +297,7 @@ impl Epoch {
             1 => {
                 self.validate_v1()?;
             }
-            2 | 3 => self.validate_v2()?,
+            2..=4 => self.validate_v2()?,
             _ => return Err("epoch version".into()),
         }
         Ok(())
@@ -267,7 +315,7 @@ impl Epoch {
                     return Err("epoch expected predecessor".into());
                 }
             }
-            2 | 3 => {
+            2..=4 => {
                 let summary = self.predecessor.as_ref().unwrap();
                 validate_catalog(&p)?;
                 let prior_epoch = p.epoch.as_ref().ok_or("epoch predecessor epoch")?;
@@ -350,6 +398,23 @@ impl Epoch {
             {
                 return Err("epoch first successor".into());
             }
+            if number(&s.segment_id)? == number(&self.segment_id)? + 1 {
+                self.check_recovery_first_seal(s)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn check_recovery_first_seal(&self, seal: &Seal) -> Result<()> {
+        if let Some(obligation) = &self.recovery {
+            let old = &obligation.reserved_seal;
+            if seal.logical_end != old.logical_end
+                || seal.source_to_exclusive != old.source_to_exclusive
+                || seal.source_anchor != old.source_anchor
+                || seal.input_root != old.input_root
+                || seal.input_count != old.input_count
+            {
+                return Err("recovery first successor obligation".into());
+            }
         }
         Ok(())
     }
@@ -389,6 +454,32 @@ impl Epoch {
             None,
         )
     }
+    pub(crate) fn recover(
+        previous: &[u8],
+        identity: Identity,
+        out: &Output,
+        source_anchor: String,
+        metadata_hash: String,
+        obligation: RecoveryObligation,
+    ) -> Result<Self> {
+        let mut e = Self::make_kind(
+            previous,
+            identity,
+            out,
+            source_anchor,
+            metadata_hash,
+            false,
+            None,
+        )?;
+        // Recompute from the same authenticated predecessor with the distinct
+        // recovery domain and its exact reserved obligation.
+        e.version = 4;
+        e.recovery = Some(obligation);
+        e.transition_hash = e.commitment()?;
+        e.validate()?;
+        e.expected_predecessor(previous)?;
+        Ok(e)
+    }
     fn make_kind(
         previous: &[u8],
         identity: Identity,
@@ -413,7 +504,7 @@ impl Epoch {
                     return Err("checkpoint requires an authenticated epoch".into());
                 }
                 (1, hex(previous), None, None, None)
-            } else if matches!(p.version, 7..=9) {
+            } else if matches!(p.version, 7..=10) {
                 let prior = p.epoch.as_ref().ok_or("epoch predecessor epoch")?;
                 (
                     if checkpoint { 3 } else { 2 },
@@ -464,6 +555,7 @@ impl Epoch {
             transition_index,
             previous_chain_hash,
             predecessor,
+            recovery: None,
         };
         e.transition_hash = e.commitment()?;
         e.validate()?;
@@ -497,7 +589,9 @@ fn predecessor_anchor(p: &Publication, allow_checkpoint: bool) -> Result<&String
         return Err("epoch predecessor state".into());
     }
     let e = p.epoch.as_ref().ok_or("epoch predecessor epoch")?;
-    if !matches!((p.version, e.version), (7, 1) | (8, 2) | (9, 3)) || p.identity != e.new_identity {
+    if !matches!((p.version, e.version), (7, 1) | (8, 2) | (9, 3) | (10, 4))
+        || p.identity != e.new_identity
+    {
         return Err("epoch predecessor version/identity".into());
     }
     let head_id = number(h.segment_id.as_ref().ok_or("epoch predecessor head")?)?;

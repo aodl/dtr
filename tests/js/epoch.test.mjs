@@ -199,6 +199,43 @@ test('same-identity v3 checkpoint bytes match the independent Rust public vector
  assert.deepEqual(actual,JSON.parse(readFileSync(new URL('../fixtures/application-checkpoint-v3.json',import.meta.url))));
 });
 
+test('sealed sparse recovery retains the original prefix and matches Rust public bytes',async()=>{
+ let h=committed();h.apply(action(h.prepareTransition(next,out,'cd'.repeat(32))));finish(h,2n);
+ const predecessor=publication(h.publicationRecord());
+ h.ingestOrdered(2n,10n,[{position:4n,payload_hex:'aa'},{position:8n,payload_hex:'bb'}],'bc'.repeat(32));
+ h.seal(3n);h.advance(1);h.ingestOrdered(10n,12n,[{position:11n,payload_hex:'cc'}],'bd'.repeat(32));
+ const before=h.snapshot();assert.throws(()=>h.prepareTransition(next,out,'ef'.repeat(32)),/boundary/);
+ const recoveryIdentity={...next,rules_hash:'07'.repeat(32),schema_hash:'08'.repeat(32)};
+ const e=h.prepareRecovery(recoveryIdentity,out,'ef'.repeat(32));
+ assert.equal(e.version,4);assert.equal(e.source_cursor,2n);assert.equal(e.recovery.admitted_cursor,12n);
+ const altered=structuredClone(action(e));altered.epoch.recovery.pending_root='ff'.repeat(32);rehash(altered.epoch);
+ assert.throws(()=>h.apply(altered),/obligation/);assert.deepEqual(h.snapshot(),before);
+ assert.throws(()=>h.apply(action(e),'before'),/commit/);assert.deepEqual(h.snapshot(),before);
+ const stale=h.propose(action(e));assert.throws(()=>h.apply(action(e),'after'),/commit/);
+ assert.throws(()=>h.commit(stale),/stale/);
+ h=TimelineCoordinator.restore(h.snapshot(),sha256(h.snapshot()),toy);
+ const committedRecovery=h.snapshot();h.apply(action(e));assert.deepEqual(h.snapshot(),committedRecovery);
+ assert.equal(h.status().pending_inputs,3);assert.equal(h.status().retired_to,2n);
+ assert.equal(h.status().ingest_head,12n);assert.equal(h.status().phase,'idle');
+ const checkpoint=publication(h.publicationRecord());assert.equal(checkpoint.data.version,10);
+ assert.throws(()=>h.seal(4n),/logical interval/);h.seal(3n);
+ h.advance(1);h=TimelineCoordinator.restore(h.snapshot(),sha256(h.snapshot()),toy);
+ h.advance(2);h.publish(h.status().ready_hash);
+ assert.equal(h.status().retired_to,10n);assert.equal(h.status().pending_inputs,1);
+ const successor=publication(h.publicationRecord());finish(h,4n);
+ assert.equal(h.status().retired_to,12n);assert.equal(h.status().pending_inputs,0);
+ const ordinary=h.prepareTransition({...recoveryIdentity,rules_hash:'09'.repeat(32)},out,'fe'.repeat(32));
+ assert.equal(ordinary.version,2);h.apply(action(ordinary));
+ const actual={predecessor_publication_hex:hex(predecessor.bytes),recovery_epoch_hex:hex(encodeCanonical(e)),
+  recovery_publication_hex:hex(checkpoint.bytes),first_recovered_seal_hex:hex(encodeSeal(successor.data.head.seal)),
+  first_recovered_publication_hex:hex(successor.bytes)};
+ assert.deepEqual(actual,JSON.parse(readFileSync(new URL('../fixtures/recovery-epoch-v4.json',import.meta.url))));
+ const prior=await ticket(predecessor),recovered=await ticket(checkpoint),first=await ticket(successor);
+ const sequence=new PublicationSequence();sequence.accept(prior);sequence.accept(recovered);sequence.accept(first);
+ await verifyRetainedPredecessor(predecessor.bytes,recovered);
+ await verifyRetainedPredecessor(checkpoint.bytes,first);
+});
+
 test('v9 same-height conflicts and invalid certificate binding remain fatal',async()=>{
  const h=committed();h.apply(action(h.prepareTransition(next,out,'cd'.repeat(32))));h.apply(action(h.prepareCheckpoint(out,'ef'.repeat(32))));const p=publication(h.publicationRecord()),t=await ticket(p),sequence=new PublicationSequence();sequence.accept(t);
  const altered=structuredClone(p.data);altered.artifacts[0].length++;const bytes=encodeCanonical(altered),bad=await verifyPinnedPublication(bytes,sha256(bytes));assert.throws(()=>sequence.accept(bad),/same-height conflicting/);assert.equal(sequence.last,t);

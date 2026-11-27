@@ -16,7 +16,7 @@ async function content(bytes,expectedRoot){
   bytes=Uint8Array.from(bytes); // Snapshot mutable transport memory before any await.
   digest(expectedRoot);if(await sha256Web(bytes)!==expectedRoot)throw new Error('publication root mismatch');
   const p=decodeCanonical(bytes);
-  if(![5,6,7,8,9].includes(p.version))throw new Error('publication version');
+  if(![5,6,7,8,9,10].includes(p.version))throw new Error('publication version');
   keys(p,p.version===5?['version','revision','identity','ingest_head','head','chunk_bytes','artifacts']
     :[ 'version','identity','head','chunk_bytes','artifacts','render_format',...(p.version>=7?['epoch']:[])]);
   if(p.chunk_bytes!==CHUNK||(p.version===5&&(!Number.isSafeInteger(p.revision)||p.revision<0)))throw new Error('publication version/revision');
@@ -44,7 +44,7 @@ async function content(bytes,expectedRoot){
     if(p.version===7){
       if(p.epoch.version!==1)throw new Error('epoch publication version');
       await content(previous,await sha256Web(previous));
-    }else if(p.epoch.version!==({8:2,9:3})[p.version])throw new Error('epoch publication version');
+    }else if(p.epoch.version!==({8:2,9:3,10:4})[p.version])throw new Error('epoch publication version');
     epochChains.set(p,await sha256Web(epochChainPayload(p.epoch)));
     checkEpochHead(p.epoch,h,p.identity,p.artifacts.slice(0,3).map(a=>a.sha256));
   }
@@ -97,7 +97,7 @@ export async function verifyRetainedPredecessor(bytes,successor){
   if(!authentic.has(successor))throw new Error('verified successor required');
   if(!(bytes instanceof Uint8Array)||bytes.length>MAX_ENVELOPE)throw new Error('publication bounds');
   bytes=Uint8Array.from(bytes);const root=await sha256Web(bytes),p=await content(bytes,root),next=successor.publication;
-  if(![6,7,8,9].includes(p.version)||![6,7,8,9].includes(next.version))throw new Error('retained publication identity');
+  if(![6,7,8,9,10].includes(p.version)||![6,7,8,9,10].includes(next.version))throw new Error('retained publication identity');
   // A successor seal authenticates only the predecessor's authoritative
   // manifest (state, events and scores). Optional render bytes require their
   // own directly authenticated catalog and cannot inherit predecessor trust.
@@ -155,7 +155,7 @@ function deployment(a,b){
  if(a.mode!==b.mode||a.canister_id!==b.canister_id||a.network!==b.network)throw new Error('observation deployment/rules changed');
 }
 function crossing(a,b,resync,previousRoot){
- if(![7,8,9].includes(b.version))throw new Error('observation deployment/rules changed');
+ if(![7,8,9,10].includes(b.version))throw new Error('observation deployment/rules changed');
  const e=b.epoch,shape=epochStructure(e),summary=e.version===1?shape.previous:{identity:shape.predecessor.identity,head:{segment_id:shape.predecessor.segment_id,logical_end:shape.predecessor.logical_end,source_to_exclusive:shape.predecessor.source_cursor}};
  if(Object.keys(a.identity).some(k=>a.identity[k]!==summary.identity[k])||a.render_format!==b.render_format)throw new Error('observation epoch identity');
  if(e.version===1){if(a.version!==6)throw new Error('observation epoch identity');}
