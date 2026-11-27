@@ -127,3 +127,27 @@ Certificate verification, deployment binding, source boundaries, same-height
 conflict detection and monotonic head protection remain mandatory. An older
 client fails closed on the new envelope; there is no trust fallback. Content-pin
 unit vectors demonstrate shared bytes, not IC certificate authenticity.
+
+## Exceptional unretired-input recovery (epoch v4 / publication v10)
+
+`prepare_recovery` requires an existing authenticated epoch, a changed identity,
+and a nonempty ordered inbox. It commits the exact preceding publication, the
+retired frontier and anchor, the admitted frontier and anchor, a root over every
+pending normalized input, the coordinator revision, and the new application
+output. Ordinary transitions still require a drained inbox.
+
+Obligation version 1 additionally binds an existing reservation, seal, and stage
+hash. Its first successor seal must retain the original source and logical
+interval and input root. Obligation version 2 identifies the journal state in
+which no stage or reservation remains. Its first successor seal must retire the
+entire originally admitted pending prefix with the original admitted anchor and
+root. It may choose a new logical end because no prior sealed logical end exists
+in that durable state. Later source arrivals remain pending in source order.
+
+The coordinator atomically changes the epoch and identity while preserving the
+inbox bytes, source frontiers, and committed predecessor publication. It clears
+only an uncommitted stage and reservation if present. A stale revision, changed
+predecessor, changed pending root, or changed stage is rejected. The first new
+segment is committed under the recovery identity; subsequent ordinary epoch
+transitions require the usual drained boundary. DTR does not decide which
+application failure is recoverable or how the pending commands are interpreted.

@@ -236,6 +236,34 @@ test('sealed sparse recovery retains the original prefix and matches Rust public
  await verifyRetainedPredecessor(checkpoint.bytes,first);
 });
 
+test('unreserved sparse recovery retains the admitted inputs through restart and later arrivals',()=>{
+ let h=committed();h.apply(action(h.prepareTransition(next,out,'cd'.repeat(32))));finish(h,2n);
+ const predecessor=publication(h.publicationRecord()).bytes;
+ h.ingestOrdered(2n,10n,[{position:4n,payload_hex:'aa'},{position:8n,payload_hex:'bb'}],'bc'.repeat(32));
+ assert.equal(h.status().phase,'idle');
+ const recoveryIdentity={...next,rules_hash:'07'.repeat(32),schema_hash:'08'.repeat(32)};
+ const e=h.prepareRecovery(recoveryIdentity,out,'ef'.repeat(32));
+ assert.equal(e.recovery.version,2);assert.equal(e.recovery.pending_count,2);assert.equal(e.recovery.reserved_seal,undefined);
+ const before=h.snapshot(),tampered=structuredClone(action(e));tampered.epoch.recovery.pending_root='ff'.repeat(32);rehash(tampered.epoch);
+ assert.throws(()=>h.apply(tampered),/obligation/);assert.deepEqual(h.snapshot(),before);
+ h.apply(action(e));h=TimelineCoordinator.restore(h.snapshot(),sha256(h.snapshot()),toy);
+ const recoveryPublication=publication(h.publicationRecord()).bytes;
+ assert.equal(h.status().retired_to,2n);assert.equal(h.status().ingest_head,10n);
+ assert.equal(h.status().pending_inputs,2);assert.notDeepEqual(publication(h.publicationRecord()).bytes,predecessor);
+ h.ingestOrdered(10n,12n,[{position:11n,payload_hex:'cc'}],'bd'.repeat(32));
+ h.seal(3n);const stage=decodeCanonical(h.snapshot()).journal.stage;
+ assert.equal(stage.seal.source_to_exclusive,10n);assert.equal(stage.seal.input_root,e.recovery.pending_root);
+ assert.equal(stage.inputs.length,2);
+ h.advance(1);h=TimelineCoordinator.restore(h.snapshot(),sha256(h.snapshot()),toy);
+ h.advance(2);h.publish(h.status().ready_hash);
+ assert.equal(h.status().retired_to,10n);assert.equal(h.status().pending_inputs,1);
+ const successor=publication(h.publicationRecord());
+ assert.deepEqual({predecessor_publication_hex:hex(predecessor),recovery_epoch_hex:hex(encodeCanonical(e)),
+  recovery_publication_hex:hex(recoveryPublication),first_recovered_seal_hex:hex(encodeSeal(successor.data.head.seal)),
+  first_recovered_publication_hex:hex(successor.bytes)},
+  JSON.parse(readFileSync(new URL('../fixtures/recovery-unreserved-v4.json',import.meta.url))));
+});
+
 test('v9 same-height conflicts and invalid certificate binding remain fatal',async()=>{
  const h=committed();h.apply(action(h.prepareTransition(next,out,'cd'.repeat(32))));h.apply(action(h.prepareCheckpoint(out,'ef'.repeat(32))));const p=publication(h.publicationRecord()),t=await ticket(p),sequence=new PublicationSequence();sequence.accept(t);
  const altered=structuredClone(p.data);altered.artifacts[0].length++;const bytes=encodeCanonical(altered),bad=await verifyPinnedPublication(bytes,sha256(bytes));assert.throws(()=>sequence.accept(bad),/same-height conflicting/);assert.equal(sequence.last,t);

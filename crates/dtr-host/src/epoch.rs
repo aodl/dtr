@@ -37,8 +37,10 @@ pub struct RecoveryObligation {
     pub admitted_anchor: String,
     pub pending_count: u32,
     pub pending_root: String,
-    pub reserved_seal: Seal,
-    pub reserved_stage_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_seal: Option<Seal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_stage_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,27 +249,48 @@ impl Epoch {
                 return Err("recovery predecessor epoch".into());
             }
             let obligation = self.recovery.as_ref().ok_or("recovery obligation")?;
-            if obligation.version != 1
+            if !matches!(obligation.version, 1 | 2)
                 || obligation.coordinator_revision > (1u64 << 53) - 1
                 || obligation.pending_count == 0
                 || obligation.pending_count > 4096
                 || obligation.admitted_cursor < self.source_cursor
-                || obligation.reserved_seal.source_from != self.source_cursor
-                || obligation.reserved_seal.source_to_exclusive > obligation.admitted_cursor
-                || obligation.reserved_seal.segment_id != self.segment_id
-                || obligation.reserved_seal.logical_start != self.logical_boundary
-                || obligation.reserved_seal.source_id != self.new_identity.source_id
             {
                 return Err("recovery obligation bounds".into());
             }
-            for value in [
-                &obligation.admitted_anchor,
-                &obligation.pending_root,
-                &obligation.reserved_stage_hash,
-            ] {
+            for value in [&obligation.admitted_anchor, &obligation.pending_root] {
                 digest(value)?;
             }
-            obligation.reserved_seal.bytes()?;
+            match obligation.version {
+                1 => {
+                    let seal = obligation
+                        .reserved_seal
+                        .as_ref()
+                        .ok_or("recovery sealed obligation")?;
+                    digest(
+                        obligation
+                            .reserved_stage_hash
+                            .as_ref()
+                            .ok_or("recovery stage hash")?,
+                    )?;
+                    if seal.source_from != self.source_cursor
+                        || seal.source_to_exclusive > obligation.admitted_cursor
+                        || seal.segment_id != self.segment_id
+                        || seal.logical_start != self.logical_boundary
+                        || seal.source_id != self.new_identity.source_id
+                    {
+                        return Err("recovery sealed obligation bounds".into());
+                    }
+                    seal.bytes()?;
+                }
+                2 => {
+                    if obligation.reserved_seal.is_some()
+                        || obligation.reserved_stage_hash.is_some()
+                    {
+                        return Err("recovery unreserved obligation".into());
+                    }
+                }
+                _ => unreachable!(),
+            }
         } else if self.recovery.is_some() {
             return Err("ordinary epoch recovery extension".into());
         }
@@ -406,14 +429,21 @@ impl Epoch {
     }
     pub(crate) fn check_recovery_first_seal(&self, seal: &Seal) -> Result<()> {
         if let Some(obligation) = &self.recovery {
-            let old = &obligation.reserved_seal;
-            if seal.logical_end != old.logical_end
-                || seal.source_to_exclusive != old.source_to_exclusive
-                || seal.source_anchor != old.source_anchor
-                || seal.input_root != old.input_root
-                || seal.input_count != old.input_count
+            if let Some(old) = &obligation.reserved_seal {
+                if seal.logical_end != old.logical_end
+                    || seal.source_to_exclusive != old.source_to_exclusive
+                    || seal.source_anchor != old.source_anchor
+                    || seal.input_root != old.input_root
+                    || seal.input_count != old.input_count
+                {
+                    return Err("recovery first successor obligation".into());
+                }
+            } else if seal.source_to_exclusive != obligation.admitted_cursor
+                || seal.source_anchor != obligation.admitted_anchor
+                || seal.input_root != obligation.pending_root
+                || seal.input_count != obligation.pending_count
             {
-                return Err("recovery first successor obligation".into());
+                return Err("recovery first successor pending obligation".into());
             }
         }
         Ok(())

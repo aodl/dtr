@@ -668,11 +668,12 @@ impl<K: Kernel> Coordinator<K> {
         self.validate()?;
         let j = &self.record.journal;
         let i = &self.record.inbox;
-        let stage = j.stage.as_ref().ok_or("recovery requires sealed stage")?;
+        let stage = j.stage.as_ref();
         if j.epoch.is_none()
             || i.pending.is_empty()
             || identity == j.identity
             || identity.source_id != j.identity.source_id
+            || (stage.is_some() != i.reservation.is_some())
         {
             return Err("unsupported recovery boundary".into());
         }
@@ -685,14 +686,14 @@ impl<K: Kernel> Coordinator<K> {
             .ok_or("recovery predecessor anchor")?
             .clone();
         let obligation = RecoveryObligation {
-            version: 1,
+            version: if stage.is_some() { 1 } else { 2 },
             coordinator_revision: self.record.revision,
             admitted_cursor: i.cursor.clone(),
             admitted_anchor: i.source_anchor.clone(),
             pending_count: i.pending.len() as u32,
             pending_root: input_root(&i.pending, number(&i.retired_to)?, number(&i.cursor)?)?,
-            reserved_seal: stage.seal.clone(),
-            reserved_stage_hash: hash(&encode(stage)?),
+            reserved_seal: stage.map(|s| s.seal.clone()),
+            reserved_stage_hash: stage.map(|s| encode(s).map(|b| hash(&b))).transpose()?,
         };
         Epoch::recover(
             &observation::publication(&self.record)?.bytes,
@@ -748,11 +749,7 @@ impl<K: Kernel> Coordinator<K> {
                 } else {
                     if epoch.version == 4 {
                         let obligation = epoch.recovery.as_ref().ok_or("recovery obligation")?;
-                        let stage = r
-                            .journal
-                            .stage
-                            .as_ref()
-                            .ok_or("recovery requires sealed stage")?;
+                        let stage = r.journal.stage.as_ref();
                         let committed_anchor = r
                             .journal
                             .head
@@ -771,8 +768,10 @@ impl<K: Kernel> Coordinator<K> {
                                     number(&r.inbox.retired_to)?,
                                     number(&r.inbox.cursor)?,
                                 )?
-                            || obligation.reserved_seal != stage.seal
-                            || obligation.reserved_stage_hash != hash(&encode(stage)?)
+                            || obligation.reserved_seal != stage.map(|s| s.seal.clone())
+                            || obligation.reserved_stage_hash
+                                != stage.map(|s| encode(s).map(|b| hash(&b))).transpose()?
+                            || (stage.is_some() != r.inbox.reservation.is_some())
                             || epoch.source_cursor != r.inbox.retired_to
                             || &epoch.source_anchor != committed_anchor
                         {
@@ -871,11 +870,17 @@ impl<K: Kernel> Coordinator<K> {
                     .filter(|e| e.version == 4 && h.segment_id.as_ref() == Some(&e.segment_id))
                     .and_then(|e| e.recovery.as_ref());
                 let (cutoff, source_anchor) = if let Some(obligation) = recovery {
-                    let old = &obligation.reserved_seal;
-                    if logical_end != old.logical_end {
-                        return Err("recovery logical interval".into());
+                    if let Some(old) = &obligation.reserved_seal {
+                        if logical_end != old.logical_end {
+                            return Err("recovery logical interval".into());
+                        }
+                        (old.source_to_exclusive.clone(), old.source_anchor.clone())
+                    } else {
+                        (
+                            obligation.admitted_cursor.clone(),
+                            obligation.admitted_anchor.clone(),
+                        )
                     }
-                    (old.source_to_exclusive.clone(), old.source_anchor.clone())
                 } else {
                     (i.cursor.clone(), i.source_anchor.clone())
                 };
@@ -905,12 +910,8 @@ impl<K: Kernel> Coordinator<K> {
                         number(&cutoff)?,
                     )?,
                 };
-                if let Some(obligation) = recovery {
-                    if s.input_count != obligation.reserved_seal.input_count
-                        || s.input_root != obligation.reserved_seal.input_root
-                    {
-                        return Err("recovery original input prefix".into());
-                    }
+                if recovery.is_some() {
+                    j.epoch.as_ref().unwrap().check_recovery_first_seal(&s)?;
                 }
                 validate_seal(j, &s, &inputs)?;
                 let bytes = self.kernel.begin(&unhex(&h.state_hex)?, &inputs, &s)?;

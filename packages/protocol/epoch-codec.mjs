@@ -60,14 +60,16 @@ export function epochStructure(e){
    ||e.segment_id!==uint(p.segment_id+1n)||e.logical_boundary!==p.logical_end||(e.version===3?e.source_cursor<p.source_cursor:e.source_cursor!==p.source_cursor))throw new Error('epoch predecessor boundary/identity');
  if(e.version===3){unhex(p.source_anchor,32);if(e.source_cursor===p.source_cursor&&e.source_anchor!==p.source_anchor)throw new Error('checkpoint empty source anchor');}
  if(e.version===4){
-  const r=e.recovery;exactKeys(r,['version','coordinator_revision','admitted_cursor','admitted_anchor','pending_count','pending_root','reserved_seal','reserved_stage_hash']);
-  if(r.version!==1||!Number.isSafeInteger(r.coordinator_revision)||r.coordinator_revision<0||!Number.isSafeInteger(r.pending_count)||r.pending_count<1||r.pending_count>4096
+  const r=e.recovery;exactKeys(r,r?.version===1?['version','coordinator_revision','admitted_cursor','admitted_anchor','pending_count','pending_root','reserved_seal','reserved_stage_hash']:['version','coordinator_revision','admitted_cursor','admitted_anchor','pending_count','pending_root']);
+  if(![1,2].includes(r.version)||!Number.isSafeInteger(r.coordinator_revision)||r.coordinator_revision<0||!Number.isSafeInteger(r.pending_count)||r.pending_count<1||r.pending_count>4096
     ||typeof r.admitted_cursor!=='bigint'||uint(r.admitted_cursor)<e.source_cursor)throw new Error('recovery obligation bounds');
-  [r.admitted_anchor,r.pending_root,r.reserved_stage_hash].forEach(d=>unhex(d,32));
-  encodeSeal(r.reserved_seal);
-  const s=r.reserved_seal;
-  if(s.source_from!==e.source_cursor||s.source_to_exclusive>r.admitted_cursor||s.segment_id!==e.segment_id
-    ||s.logical_start!==e.logical_boundary||s.source_id!==e.new_identity.source_id)throw new Error('recovery obligation bounds');
+  [r.admitted_anchor,r.pending_root].forEach(d=>unhex(d,32));
+  if(r.version===1){
+   unhex(r.reserved_stage_hash,32);encodeSeal(r.reserved_seal);
+   const s=r.reserved_seal;
+   if(s.source_from!==e.source_cursor||s.source_to_exclusive>r.admitted_cursor||s.segment_id!==e.segment_id
+     ||s.logical_start!==e.logical_boundary||s.source_id!==e.new_identity.source_id)throw new Error('recovery obligation bounds');
+  }
  }
  return {previous:null,predecessor:p,bytes:null};
 }
@@ -83,8 +85,9 @@ export function checkEpochHead(e,h,identityValue,hashes){
   const s=h.seal;
   if(!s||s.epoch_hash!==e.transition_hash||s.logical_start<e.logical_boundary||s.source_from<e.source_cursor)throw new Error('epoch successor commitment');
   if(s.segment_id===e.segment_id+1n&&(s.previous_manifest!==e.transition_hash||s.previous_state!==e.state_hash||s.logical_start!==e.logical_boundary||s.source_from!==e.source_cursor))throw new Error('epoch first successor');
-  if(s.segment_id===e.segment_id+1n&&e.version===4){const old=e.recovery.reserved_seal;
-   if(s.logical_end!==old.logical_end||s.source_to_exclusive!==old.source_to_exclusive||s.source_anchor!==old.source_anchor||s.input_root!==old.input_root||s.input_count!==old.input_count)throw new Error('recovery first successor obligation');}
+  if(s.segment_id===e.segment_id+1n&&e.version===4){const o=e.recovery,old=o.reserved_seal;
+   if(old){if(s.logical_end!==old.logical_end||s.source_to_exclusive!==old.source_to_exclusive||s.source_anchor!==old.source_anchor||s.input_root!==old.input_root||s.input_count!==old.input_count)throw new Error('recovery first successor obligation');}
+   else if(s.source_to_exclusive!==o.admitted_cursor||s.source_anchor!==o.admitted_anchor||s.input_root!==o.pending_root||s.input_count!==o.pending_count)throw new Error('recovery first successor pending obligation');}
  }
 }
 export function validateEpochPredecessorShape(p,allowCheckpoint=false){return catalog(p,allowCheckpoint);}

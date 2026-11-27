@@ -28,6 +28,16 @@ function checkRevision(n) {
   if (!Number.isSafeInteger(n) || n < 0 || n > MAX_REVISION) throw new Error('coordinator revision');
 }
 function same(a, b) { return sha256(encodeCanonical(a)) === sha256(encodeCanonical(b)); }
+function checkRecoveryFirstSeal(o,s){
+  const old=o.reserved_seal;
+  if(old){
+    if(s.logical_end!==old.logical_end||s.source_to_exclusive!==old.source_to_exclusive
+      ||s.source_anchor!==old.source_anchor||s.input_root!==old.input_root||s.input_count!==old.input_count)
+      throw new Error('recovery first successor obligation');
+  }else if(s.source_to_exclusive!==o.admitted_cursor||s.source_anchor!==o.admitted_anchor
+    ||s.input_root!==o.pending_root||s.input_count!==o.pending_count)
+    throw new Error('recovery first successor pending obligation');
+}
 function stores(record, kernel) {
   const journal = new SegmentJournal(new AtomicJournalStore(record.journal), kernel);
   const inbox = new VerifiedInbox(new AtomicJournalStore(record.inbox));
@@ -52,9 +62,7 @@ function validate(record, kernel) {
     const o=j.epoch.recovery,retained=i.pending.filter(row=>row.position<o.admitted_cursor);
     if(i.cursor<o.admitted_cursor||retained.length!==o.pending_count
       ||inputRoot(retained,i.retired_to,o.admitted_cursor)!==o.pending_root)throw new Error('recovery retained pending prefix');
-    if(j.stage){const s=j.stage.seal,old=o.reserved_seal;
-      if(s.logical_end!==old.logical_end||s.source_to_exclusive!==old.source_to_exclusive
-        ||s.source_anchor!==old.source_anchor||s.input_root!==old.input_root||s.input_count!==old.input_count)throw new Error('recovery first successor obligation');}
+    if(j.stage)checkRecoveryFirstSeal(o,j.stage.seal);
   }
   if (encodeCanonical(record).length > MAX_COORDINATOR_BYTES) throw new Error('coordinator byte capacity');
   return pair;
@@ -122,11 +130,12 @@ export class TimelineCoordinator {
   }
   prepareRecovery(identity,out,metadataHash){
     const r=this.store.read(),j=r.journal,i=r.inbox,s=j.stage;
-    if(!j.epoch||!s||!i.pending.length||same(identity,j.identity)||identity.source_id!==j.identity.source_id)throw new Error('unsupported recovery boundary');
+    if(!j.epoch||!i.pending.length||same(identity,j.identity)||identity.source_id!==j.identity.source_id
+      ||Boolean(s)!==Boolean(i.reservation))throw new Error('unsupported recovery boundary');
     const anchor=j.head.seal?.source_anchor??j.epoch.source_anchor;
-    const recovery={version:1,coordinator_revision:r.revision,admitted_cursor:i.cursor,admitted_anchor:i.source_anchor,
+    const recovery={version:s?1:2,coordinator_revision:r.revision,admitted_cursor:i.cursor,admitted_anchor:i.source_anchor,
       pending_count:i.pending.length,pending_root:inputRoot(i.pending,i.retired_to,i.cursor),
-      reserved_seal:structuredClone(s.seal),reserved_stage_hash:sha256(encodeCanonical(s))};
+      ...(s?{reserved_seal:structuredClone(s.seal),reserved_stage_hash:sha256(encodeCanonical(s))}:{})};
     return makeRecovery(publication(r).bytes,identity,out,anchor,metadataHash,recovery);
   }
   #transitionBoundary(r,allowCheckpoint=false,allowEmptyPrefix=false){const j=r.journal,i=r.inbox;
@@ -146,9 +155,9 @@ export class TimelineCoordinator {
         validateEpoch(e);epochOutput(e,out);
         if(j.epoch&&same(j.epoch,e)){unchanged=true;break;}
         if(e.version===4){const o=e.recovery,s=j.stage,anchor=j.head.seal?.source_anchor??j.epoch?.source_anchor;
-          if(!s||o.coordinator_revision!==r.revision||o.admitted_cursor!==i.cursor||o.admitted_anchor!==i.source_anchor
+          if(Boolean(s)!==Boolean(i.reservation)||o.coordinator_revision!==r.revision||o.admitted_cursor!==i.cursor||o.admitted_anchor!==i.source_anchor
             ||o.pending_count!==i.pending.length||o.pending_root!==inputRoot(i.pending,i.retired_to,i.cursor)
-            ||!same(o.reserved_seal,s.seal)||o.reserved_stage_hash!==sha256(encodeCanonical(s))
+            ||(s?(!same(o.reserved_seal,s.seal)||o.reserved_stage_hash!==sha256(encodeCanonical(s))):o.version!==2)
             ||e.source_cursor!==i.retired_to||e.source_anchor!==anchor)throw new Error('recovery expected journal/inbox obligation');
         }else this.#transitionBoundary(r,e.version===3||j.epoch?.version===3,e.version===3);
         validateEpochPredecessor(e,publication(r).bytes);
@@ -179,14 +188,14 @@ export class TimelineCoordinator {
       case 'seal': {
         if (j.stage || i.reservation) throw new Error('coordinator already sealed');
         const h=j.head,o=j.epoch?.version===4&&h.segment_id===j.epoch.segment_id?j.epoch.recovery:null;
-        const cutoff=o?o.reserved_seal.source_to_exclusive:i.cursor;
-        if(o&&uint(action.logical_end)!==o.reserved_seal.logical_end)throw new Error('recovery logical interval');
+        const cutoff=o?(o.reserved_seal?.source_to_exclusive??o.admitted_cursor):i.cursor;
+        if(o?.reserved_seal&&uint(action.logical_end)!==o.reserved_seal.logical_end)throw new Error('recovery logical interval');
         const inputs=canonicalInputs(i.pending.filter(row=>row.position<cutoff));
         const seal=makeSeal({...j.identity, segment_id:h.segment_id===null?0n:h.segment_id+1n,
           logical_start:h.logical_end,logical_end:uint(action.logical_end),source_from:h.source_to_exclusive,
-          source_to_exclusive:cutoff,source_anchor:o?o.reserved_seal.source_anchor:i.source_anchor,previous_state:h.state_hash,
+          source_to_exclusive:cutoff,source_anchor:o?(o.reserved_seal?.source_anchor??o.admitted_anchor):i.source_anchor,previous_state:h.state_hash,
           previous_manifest:h.manifest_hash,...(j.epoch?{epoch_hash:j.epoch.transition_hash}:{})},inputs,cutoff);
-        if(o&&(seal.input_count!==o.reserved_seal.input_count||seal.input_root!==o.reserved_seal.input_root))throw new Error('recovery original input prefix');
+        if(o)checkRecoveryFirstSeal(o,seal);
         // A thrown begin/snapshot leaves the authoritative input reservation untouched.
         cursor=this.kernel.begin(unhex(h.state_hex), inputs, seal);
         const saved=cursor.snapshot(); j.fence++; j.revision++;
